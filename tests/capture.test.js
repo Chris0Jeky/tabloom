@@ -10,6 +10,23 @@ import assert from 'node:assert/strict';
 import { Segmenter, difference, sharpnessOf, signatureOf } from '../tools/capture/analyse.mjs';
 import { detectTabBand, BandTracker } from '../tools/capture/locate.mjs';
 import { parseBoxFile, boxesToShot } from '../tools/capture/ocr.mjs';
+import {
+  classifyGlyphs,
+  coarseGrid,
+  describeGlyph,
+  findHoles,
+  gridDistance,
+  isSlashedZero,
+  nearestGlyph,
+} from '../tools/capture/shape.mjs';
+import {
+  groupBarLines,
+  invert,
+  isDarkBackground,
+  prepareForOcr,
+  stripRules,
+  toPgm,
+} from '../tools/capture/preprocess.mjs';
 import { stitchShots, beatSignature } from '../tools/capture/assemble.mjs';
 import { eventsToTab } from '../tools/capture/emit.mjs';
 
@@ -227,4 +244,267 @@ test('emitted ASCII tab parses back to the same beats', () => {
     [['1:0', '2:1'], ['1:12']],
   );
   assert.equal(score.sections[0].events[1].barBefore, true);
+});
+
+/* ------------------------------------------------------------------ *
+ * Pre-OCR cleanup: these are the measurements that made OCR usable.  *
+ * ------------------------------------------------------------------ */
+
+const PW = 400;
+const PH = 200;
+
+/**
+ * A tab-like crop: light paper, three full-width string lines, one bar line, and
+ * a small glyph that must survive the cleanup.
+ */
+function tabCrop({
+  background = 240,
+  ink = 40,
+  glyph = { x: 100, y: 96, w: 6, h: 8 },
+  barX = 300,
+} = {}) {
+  const frame = flatFrame(background, PW, PH);
+  const put = (x, y) => {
+    if (x >= 0 && x < PW && y >= 0 && y < PH) frame[y * PW + x] = ink;
+  };
+
+  for (const y of [50, 100, 150]) {
+    for (let x = 0; x < PW; x += 1) put(x, y);
+  }
+  for (let y = 40; y < 160; y += 1) put(barX, y);
+  for (let dy = 0; dy < glyph.h; dy += 1) {
+    for (let dx = 0; dx < glyph.w; dx += 1) put(glyph.x + dx, glyph.y + dy);
+  }
+
+  return frame;
+}
+
+test('polarity is detected and can be flipped', () => {
+  const white = flatFrame(240, 20, 20);
+  const black = flatFrame(20, 20, 20);
+  assert.equal(isDarkBackground(white), false);
+  assert.equal(isDarkBackground(black), true);
+  assert.equal(invert(new Uint8Array([0, 128, 255]))[0], 255);
+  assert.equal(invert(new Uint8Array([0, 128, 255]))[2], 0);
+});
+
+test('string lines are stripped but glyphs survive', () => {
+  const crop = tabCrop();
+  const { pixels, horizontal, vertical } = stripRules(crop, PW, PH);
+
+  // the lines are gone
+  assert.equal(pixels[50 * PW + 10], 255);
+  assert.equal(pixels[150 * PW + 380], 255);
+  assert.equal(horizontal.length >= 3, true);
+
+  // the glyph is untouched, including the row that a line crossed
+  assert.equal(pixels[96 * PW + 100], 40);
+  assert.equal(pixels[103 * PW + 105], 40);
+
+  // the bar line is recorded, not silently deleted
+  assert.equal(vertical.some((rule) => rule.x === 300), true);
+});
+
+test('a digit stroke is not mistaken for a string line', () => {
+  // 20 px wide stroke: 5% of the width, under the 8% line threshold
+  const crop = tabCrop({ glyph: { x: 100, y: 96, w: 20, h: 8 } });
+  const { pixels } = stripRules(crop, PW, PH);
+  assert.equal(pixels[98 * PW + 105], 40);
+});
+
+test('bar lines group into one entry per x position', () => {
+  const rules = [
+    { x: 10, start: 0, end: 40 },
+    { x: 11, start: 0, end: 60 },
+    { x: 200, start: 0, end: 50 },
+  ];
+  const grouped = groupBarLines(rules);
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].bottom, 60);
+  assert.equal(grouped[1].centerX, 200);
+});
+
+test('preparing a frame normalises polarity and returns the bars', () => {
+  // same tab, but white ink on a black background
+  const invertedCrop = invert(tabCrop());
+  const prepared = prepareForOcr(invertedCrop, PW, PH);
+
+  assert.equal(prepared.inverted, true);
+  assert.equal(prepared.bars.length, 1);
+  assert.equal(prepared.bars[0].centerX, 300);
+  // after normalising, paper is light again
+  assert.ok(prepared.pixels[0] > 128);
+});
+
+test('preparation leaves an already-light frame alone', () => {
+  const prepared = prepareForOcr(tabCrop(), PW, PH);
+  assert.equal(prepared.inverted, false);
+});
+
+test('the prepared frame serialises as a PGM tesseract can read', () => {
+  const pgm = toPgm(new Uint8Array([1, 2, 3, 4]), 2, 2);
+  assert.equal(pgm.subarray(0, 11).toString('ascii'), 'P5\n2 2\n255\n');
+  assert.equal(pgm.length, 11 + 4);
+});
+
+test('image-detected bar lines drive barBefore', () => {
+  // two digits either side of a bar line at x=50
+  const text = ['0 10 22 6 8 0', '1 80 22 6 8 0'].join('\n');
+  const shot = boxesToShot(parseBoxFile(text), { stringCount: 6, barColumns: [50] });
+  assert.equal(shot.events.length, 2);
+  assert.equal(shot.events[0].barBefore, false);
+  assert.equal(shot.events[1].barBefore, true);
+});
+
+/* ------------------------------------------------------------------ *
+ * Glyph shape: what tesseract cannot say, and what the geometry can.  *
+ * ------------------------------------------------------------------ */
+
+const GW = 40;
+const GH = 60;
+
+/** Draw an elliptical ring. */
+function ring(frame, { cx, cy, rx, ry, thickness = 0.26 }) {
+  for (let y = 0; y < GH; y += 1) {
+    for (let x = 0; x < GW; x += 1) {
+      const dx = (x - cx) / rx;
+      const dy = (y - cy) / ry;
+      const r = Math.sqrt(dx * dx + dy * dy);
+      if (r <= 1 && r >= 1 - thickness) frame[y * GW + x] = 0;
+    }
+  }
+}
+
+/** Draw a thin diagonal stroke, like the slash through a zero. */
+function slash(frame, { x0, y0, x1, y1, halfWidth = 1.5 }) {
+  const steps = 200;
+  for (let i = 0; i <= steps; i += 1) {
+    const t = i / steps;
+    const cx = x0 + (x1 - x0) * t;
+    const cy = y0 + (y1 - y0) * t;
+    for (let y = Math.floor(cy - halfWidth); y <= cy + halfWidth; y += 1) {
+      for (let x = Math.floor(cx - halfWidth); x <= cx + halfWidth; x += 1) {
+        if (x < 0 || x >= GW || y < 0 || y >= GH) continue;
+        frame[y * GW + x] = 0;
+      }
+    }
+  }
+}
+
+function glyphFrame(draw) {
+  const pixels = new Uint8Array(GW * GH).fill(255);
+  draw(pixels);
+  return {
+    pixels,
+    width: GW,
+    height: GH,
+    component: { x: 0, y: 0, w: GW, h: GH },
+  };
+}
+
+const slashedZeroFrame = () => glyphFrame((pixels) => {
+  ring(pixels, { cx: 20, cy: 30, rx: 13, ry: 27 });
+  slash(pixels, { x0: 9, y0: 51, x1: 31, y1: 9 });
+});
+
+const eightFrame = () => glyphFrame((pixels) => {
+  ring(pixels, { cx: 20, cy: 17, rx: 11, ry: 15 });
+  ring(pixels, { cx: 20, cy: 43, rx: 12, ry: 16 });
+});
+
+const plainZeroFrame = () => glyphFrame((pixels) => {
+  ring(pixels, { cx: 20, cy: 30, rx: 13, ry: 27 });
+});
+
+function shapeOf(built) {
+  return describeGlyph(built.pixels, built.width, built.component);
+}
+
+test('a closed ring has exactly one counter', () => {
+  const shape = shapeOf(plainZeroFrame());
+  assert.equal(shape.holes.length, 1);
+});
+
+test('a slash through the ring splits it into two equal holes on a diagonal', () => {
+  const shape = shapeOf(slashedZeroFrame());
+  assert.equal(shape.holes.length, 2);
+  assert.equal(isSlashedZero(shape), true);
+});
+
+test('an eight has two stacked, unequal counters and is not a slashed zero', () => {
+  const shape = shapeOf(eightFrame());
+  assert.equal(shape.holes.length, 2);
+  assert.equal(isSlashedZero(shape), false);
+  // stacked: barely any horizontal offset between the counters
+  const [a, b] = shape.holes;
+  assert.ok(Math.abs(a.cx - b.cx) / shape.w < 0.08);
+});
+
+test('describeGlyph reports the box aspect and a grid', () => {
+  const shape = shapeOf(plainZeroFrame());
+  assert.ok(Math.abs(shape.aspect - GW / GH) < 1e-9);
+  assert.equal(shape.grid.length, 12 * 16);
+  assert.ok(shape.ink > 0);
+});
+
+test('a glyph tesseract refused is read as zero when the shape says slashed ring', () => {
+  const labels = classifyGlyphs([{ char: '', shape: shapeOf(slashedZeroFrame()) }]);
+  assert.deepEqual(labels, [{ char: '0', source: 'shape' }]);
+});
+
+test('a slashed zero that tesseract called 4 is corrected to zero', () => {
+  const labels = classifyGlyphs([{ char: '4', shape: shapeOf(slashedZeroFrame()) }]);
+  assert.equal(labels[0].char, '0');
+  assert.equal(labels[0].source, 'shape');
+});
+
+test('a confident 8 is never overruled by the shape rule', () => {
+  const labels = classifyGlyphs([{ char: '8', shape: shapeOf(eightFrame()) }]);
+  assert.deepEqual(labels, [{ char: '8', source: 'ocr' }]);
+});
+
+test('a refused glyph is recovered from an identical glyph in the same frame', () => {
+  const built = plainZeroFrame();
+  const shape = shapeOf(built);
+  const labels = classifyGlyphs([
+    { char: '6', shape },
+    { char: '', shape },
+  ]);
+  assert.equal(labels[0].char, '6');
+  assert.equal(labels[1].char, '6');
+  assert.equal(labels[1].source, 'template');
+  assert.equal(labels[1].distance, 0);
+});
+
+test('templates from an earlier frame repair a glyph this frame cannot', () => {
+  const shape = shapeOf(plainZeroFrame());
+  const labels = classifyGlyphs([{ char: '', shape }], { samples: [{ char: '3', grid: shape.grid }] });
+  assert.equal(labels[0].char, '3');
+  assert.equal(labels[0].source, 'template');
+});
+
+test('a glyph that matches nothing nearby is dropped, not guessed', () => {
+  const empty = describeGlyph(glyphFrame(() => {}).pixels, GW, {
+    x: 0, y: 0, w: GW, h: GH,
+  });
+  const labels = classifyGlyphs([
+    { char: '5', shape: shapeOf(plainZeroFrame()) },
+    { char: '', shape: empty },
+  ]);
+  assert.equal(labels[1].char, '');
+});
+
+test('grid distance is zero for identical grids and bounded by the threshold', () => {
+  const a = new Float32Array([0, 1, 0, 1]);
+  const b = new Float32Array([1, 1, 1, 1]);
+  assert.equal(gridDistance(a, a), 0);
+  assert.equal(gridDistance(a, b), 0.5);
+  assert.equal(nearestGlyph(b, [{ char: '7', grid: a }], { maxTemplateDistance: 0.4 }), null);
+  assert.equal(nearestGlyph(b, [{ char: '7', grid: a }], { maxTemplateDistance: 0.6 }).char, '7');
+});
+
+test('coarseGrid normalises density to the unit interval', () => {
+  const mask = new Uint8Array(4 * 4).fill(1);
+  const grid = coarseGrid(mask, 4, 4, { gridWidth: 2, gridHeight: 2 });
+  assert.deepEqual([...grid], [1, 1, 1, 1]);
 });

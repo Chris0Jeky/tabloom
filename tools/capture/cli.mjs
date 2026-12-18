@@ -18,7 +18,7 @@ import { join, resolve } from 'node:path';
 import { execTool, probeVideo, scaledHeight, hasTool } from './bin.mjs';import { extractGrayStream, grabFrame, readGrayFrames } from './frames.mjs';
 import { Segmenter } from './analyse.mjs';
 import { BandTracker, parseCrop } from './locate.mjs';
-import { detectOcr, readBoxes, boxesToShot } from './ocr.mjs';
+import { detectOcr, readBoxesFromFrame, boxesToShot } from './ocr.mjs';
 import { stitchShots } from './assemble.mjs';
 import { eventsToTab, renderReport } from './emit.mjs';
 import { parseAsciiTab, createScore, resolveTuning } from '../../src/index.js';
@@ -231,20 +231,48 @@ async function captureFrames({ file, outDir, shots, band, video, analysis, setti
 
 async function ocrFrames({ frameShots, settings, ocrMode, outDir }) {
   const scans = [];
+  // Glyphs read confidently in earlier frames become templates for later ones.
+  // Same video, same tab renderer, same font — but a single frame may not contain
+  // the digit that failed in it.
+  const samples = [];
   for (const [index, entry] of frameShots.entries()) {
     if (ocrMode === 'none') {
       scans.push({ ...entry, boxes: [], events: [], warnings: [], confidence: 0 });
       continue;
     }
-    const boxes = await readBoxes(entry.pngPath, {
+    const read = await readBoxesFromFrame(entry.pngPath, {
+      width: settings.ocrWidth,
       psm: settings.psm,
       lang: settings.lang,
-      keepTemp: Boolean(settings.keepTemp),
+      samples,
     });
-    const shot = boxesToShot(boxes, { stringCount: settings.strings });
-    scans.push({ ...entry, boxes, ...shot });
+    samples.push(...read.samples);
+    const shot = boxesToShot(read.boxes, {
+      stringCount: settings.strings,
+      barColumns: read.bars.map((bar) => bar.centerX),
+    });
+    // Say out loud when a glyph needed the shape fallback: it is a repair, and
+    // silent repairs are how a transcription quietly becomes fiction.
+    if (read.sources.shape || read.sources.template) {
+      const repaired = [];
+      if (read.sources.shape) repaired.push(`${read.sources.shape} by shape`);
+      if (read.sources.template) repaired.push(`${read.sources.template} by template`);
+      shot.warnings.push(`recovered ${repaired.join(', ')} glyph(s)`);
+    }
+    if (read.sources.dropped) {
+      shot.warnings.push(`${read.sources.dropped} glyph(s) could not be read and were dropped`);
+    }
+    scans.push({
+      ...entry,
+      boxes: read.boxes,
+      inverted: read.inverted,
+      sources: read.sources,
+      ...shot,
+    });
     log(
       `    read ${entry.name}: ${shot.events.length} beat(s)` +
+        ` (glyphs: ${read.sources.ocr} ocr, ${read.sources.shape} shape, ` +
+        `${read.sources.template} template, ${read.sources.dropped} dropped)` +
         (shot.warnings.length ? ` (${shot.warnings.length} warning(s))` : ''),
     );
   }
@@ -366,6 +394,7 @@ async function run(argv) {
       time: scan.shot.time,
       beats: scan.events.length,
       confidence: scan.confidence ?? 0,
+      glyphs: scan.sources ?? null,
       warnings: scan.warnings,
     })),
     result: { beats: stitched.events.length, joins: stitched.joins },

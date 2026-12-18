@@ -9,6 +9,8 @@
  * survive shot selection, and only those go to OCR.
  */
 
+import { stat } from 'node:fs/promises';
+
 import { execTool } from './bin.mjs';
 
 /**
@@ -73,6 +75,27 @@ export async function grabFrame(options) {
 
   await execTool(ffmpeg, args);
   return outFile;
+}
+
+/**
+ * Decode a still image to a greyscale raw buffer at a target width.
+ * The height follows the aspect ratio (kept even), so the caller can size the
+ * buffer as `width * height`.
+ */
+export async function imageToGray(imagePath, outFile, options = {}) {
+  const { width = 1800, ffmpeg = 'ffmpeg' } = options;
+
+  await execTool(ffmpeg, [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-i', imagePath,
+    '-vf', `scale=${width}:-2:flags=lanczos,format=gray`,
+    '-f', 'rawvideo',
+    '-pix_fmt', 'gray',
+    outFile,
+  ]);
+
+  const { size } = await stat(outFile);
+  return { file: outFile, width, height: Math.round(size / width) };
 }
 
 /**
